@@ -179,4 +179,49 @@ Method (the same as the upstream README benchmark, plus a Metal bar):
    - peak RSS via `/usr/bin/time -l` ("maximum resident set size");
    - cold start time (first token latency after a fresh launch, file cache dropped where possible).
 
-**Status:** this comparison has not been run yet.
+**Status:** throughput and peak RSS are measured (below). The greedy-decode correctness check and the cold start time are not run yet.
+
+### 5.1 Results (2026-12-11)
+
+Machine: Apple M4 Max, macOS 26.7.3. llama.cpp 1.1.1 (build 12977, commit 1579b0254, Homebrew bottle). Weights: Qwen3-0.6B Q8_0 (GGUF for llama.cpp, the `.asmbin` converted from it for llm.asm). 64 generated tokens, 3 runs each, average reported.
+
+Generation (tok/s, higher is better):
+
+| Threads | llama.cpp CPU (`-ngl 0`, tg64) | llm.asm arm64 (decode) |
+|---|---|---|
+| 1 | 109.83 | 91.46 |
+| 4 | 254.07 | 289.10 |
+| 10 | 261.78 | 236.38 |
+| Metal (`-ngl 99`) | 320.88 | n/a (CPU only) |
+
+Prompt processing (tok/s):
+
+| Threads | llama.cpp CPU (pp34) | llm.asm arm64 (prefill, 29 tokens) |
+|---|---|---|
+| 1 | 261.54 | 82.15 |
+| 4 | 955.26 | 313.92 |
+| 10 | 1992.16 | 323.74 |
+| Metal (`-ngl 99`) | 2568.91 | n/a (CPU only) |
+
+Peak RSS at 4 threads (`/usr/bin/time -l`): llm.asm 668,303,360 bytes (637 MiB); `llama-bench` CPU-only 1,398,095,872 bytes (1333 MiB).
+
+Raw llm.asm runs (prefill / decode tok/s):
+
+| Threads | Run 1 | Run 2 | Run 3 |
+|---|---|---|---|
+| 1 | 29.96 / 92.11 | 111.02 / 91.93 | 105.47 / 90.34 |
+| 4 | 339.87 / 317.03 | 294.34 / 274.06 | 307.56 / 276.21 |
+| 10 | 239.08 / 252.45 | 350.37 / 168.93 | 381.77 / 287.77 |
+
+Reading:
+
+- Generation: llm.asm is ahead at 4 threads, behind at 1 thread, and behind at 10 threads, where its runs vary widely (168.93 to 287.77). Metal is faster than both CPU paths.
+- Prompt processing: llama.cpp is about 3x faster at 1 and 4 threads and about 6x faster at 10 threads. Batched prefill is the largest gap in this port.
+- Memory: llm.asm peaks at about half the RSS of `llama-bench`.
+
+Caveats:
+
+- The prompt lengths differ (29 tokens for llm.asm, 34 for `llama-bench`), so the prompt-processing rows are close but not identical work.
+- The first 1-thread llm.asm run (29.96 tok/s prefill) includes a cold file cache and pulls that average down.
+- The llama.cpp `±` spread at Metal pp34 was large (2568.91 ± 750.58).
+- Binary size is not compared here: the Homebrew `llama-bench` is a small launcher over shared libraries, so its file size says nothing.

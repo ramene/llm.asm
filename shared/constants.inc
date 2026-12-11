@@ -3,6 +3,50 @@
 ; Pure x86-64 NASM assembly (zero libc, zero external dependencies)
 ; ============================================================================
 
+%ifdef MACOS
+; --- macOS (XNU) x86-64 BSD syscall numbers: 0x2000000 | BSD number ---
+%define SYS_read            0x2000003   ; read(3)
+%define SYS_write           0x2000004   ; write(4)
+%define SYS_open            0x2000005   ; open(5)   (replaces Linux openat 257)
+%define SYS_close           0x2000006   ; close(6)
+%define SYS_fstat           0x2000153   ; fstat64(339) (replaces Linux fstat 5)
+%define SYS_mmap            0x20000C5   ; mmap(197)
+%define SYS_munmap          0x2000049   ; munmap(73)
+%define SYS_exit            0x2000001   ; exit(1) = whole process (replaces exit_group 231)
+%define SYS_exit_group      0x2000001
+%define SYS_gettimeofday    0x2000074   ; gettimeofday(116) (no clock_gettime syscall on XNU)
+%define SYS_bsdthread_create    0x2000168   ; 360 (replaces Linux clone 56)
+%define SYS_bsdthread_terminate 0x2000169   ; 361 (replaces Linux exit 60 in workers)
+%define SYS_bsdthread_register  0x200016E   ; 366
+%define SYS_ulock_wait      0x2000203   ; __ulock_wait(515)  (replaces futex WAIT)
+%define SYS_ulock_wake      0x2000204   ; __ulock_wake(516)  (replaces futex WAKE)
+
+%define O_RDONLY            0
+%define O_WRONLY_CREAT_TR   0x601       ; O_WRONLY | O_CREAT(0x200) | O_TRUNC(0x400)
+%define MODE_0644           0o644
+%define PROT_READ           1
+%define PROT_RW             3
+%define MAP_PRIVATE         2
+%define MAP_PRIV_ANON       0x1002      ; MAP_PRIVATE | MAP_ANON(0x1000)
+%define PTHREAD_START_CUSTOM 0x01000000
+%define UL_COMPARE_AND_WAIT 1
+%define ULF_WAKE_ALL        0x100
+; struct stat64 (macOS x86-64): st_size at offset 96, total size 144
+%define STAT_SIZE           144
+%define STAT_ST_SIZE        96
+
+; XNU returns errors with CF=1 and a positive errno in rax; normalize to the
+; Linux convention (negative errno) so every caller keeps its `js`/`jle` checks.
+%macro OSCALL 0
+    syscall
+    jnc     %%ok
+    neg     rax
+%%ok:
+%endmacro
+%else
+%macro OSCALL 0
+    syscall
+%endmacro
 ; --- Linux x86-64 syscall numbers ---
 %define SYS_read            0
 %define SYS_write           1
@@ -37,6 +81,7 @@
 ; struct stat (x86-64 Linux): st_size at offset 48, total size 144
 %define STAT_SIZE           144
 %define STAT_ST_SIZE        48
+%endif ; MACOS
 
 ; --- .asmbin Header Offsets (128 bytes) ---
 %define ASMBIN_MAGIC        0x4C4D5341  ; "ASML"

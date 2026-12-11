@@ -53,7 +53,7 @@ read_all:
     mov     rsi, rbx
     mov     rdx, r12
     mov     eax, SYS_read
-    syscall
+    OSCALL
     cmp     rax, -4
     je      .lp
     test    rax, rax

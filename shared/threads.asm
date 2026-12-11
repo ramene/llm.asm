@@ -24,6 +24,47 @@ default rel
 
 %define SPIN_LIMIT  200000
 
+; Wait while *addr == val (32-bit), wake all waiters on addr.
+; Linux: futex(FUTEX_WAIT/WAKE_PRIVATE).  macOS: __ulock_wait/__ulock_wake.
+%macro TP_WAIT 2            ; %1 = addr label, %2 = expected value (32-bit reg)
+%ifdef MACOS
+    mov     edi, UL_COMPARE_AND_WAIT
+    lea     rsi, [rel %1]
+    mov     edx, %2
+    xor     r10d, r10d              ; timeout = 0 -> wait forever
+    mov     eax, SYS_ulock_wait
+    syscall
+%else
+    lea     rdi, [rel %1]
+    mov     esi, FUTEX_WAIT_PRIVATE
+    mov     edx, %2
+    xor     r10d, r10d
+    xor     r8d, r8d
+    xor     r9d, r9d
+    mov     eax, SYS_futex
+    syscall
+%endif
+%endmacro
+
+%macro TP_WAKE_ALL 1        ; %1 = addr label
+%ifdef MACOS
+    mov     edi, UL_COMPARE_AND_WAIT | ULF_WAKE_ALL
+    lea     rsi, [rel %1]
+    xor     edx, edx
+    mov     eax, SYS_ulock_wake
+    syscall
+%else
+    lea     rdi, [rel %1]
+    mov     esi, FUTEX_WAKE_PRIVATE
+    mov     edx, FUTEX_WAKE_ALL
+    xor     r10d, r10d
+    xor     r8d, r8d
+    xor     r9d, r9d
+    mov     eax, SYS_futex
+    syscall
+%endif
+%endmacro
+
 extern sys_mmap_anon
 extern matmul_q8_0_range
 %if FAST_Q8
@@ -80,6 +121,21 @@ tp_init:
 
     mov     r12, rdi                    ; total threads
     mov     rbx, 1                      ; worker tid = 1 .. n_threads - 1
+%ifdef MACOS
+    ; Register our raw thread entry with the kernel (once per process).
+    cmp     byte [rel tp_registered], 0
+    jne     .spawn_lp
+    lea     rdi, [rel tp_thread_start]  ; threadstart
+    xor     esi, esi                    ; wqthread (unused)
+    xor     edx, edx                    ; pthsize (unused)
+    xor     r10d, r10d
+    xor     r8d, r8d
+    xor     r9d, r9d
+    mov     eax, SYS_bsdthread_register
+    syscall
+    jc      .spawn_fail
+    mov     byte [rel tp_registered], 1
+%endif
 .spawn_lp:
     cmp     rbx, r12
     jae     .done
@@ -89,6 +145,21 @@ tp_init:
     test    rax, rax
     js      .spawn_fail
 
+%ifdef MACOS
+    ; bsdthread_create(func, arg=tid, stack_top, pthread=tid, PTHREAD_START_CUSTOM)
+    ; New thread enters tp_thread_start with rcx = arg, r8 = stack_top.
+    lea     rdx, [rax + WORKER_STACK_SIZE - 16]
+    lea     rdi, [rel tp_thread_start]
+    mov     rsi, rbx
+    mov     r10, rbx
+    mov     r8d, PTHREAD_START_CUSTOM
+    xor     r9d, r9d
+    mov     eax, SYS_bsdthread_create
+    syscall
+    jc      .spawn_fail
+    inc     rbx
+    jmp     .spawn_lp
+%else
     lea     rsi, [rax + WORKER_STACK_SIZE - 16]
     mov     [rsi], rbx                  ; pass tid on worker's own stack
 
@@ -105,6 +176,7 @@ tp_init:
 
     inc     rbx
     jmp     .spawn_lp
+%endif
 
 .spawn_fail:
     mov     [rel tp_n_threads], rbx
@@ -137,14 +209,7 @@ tp_init:
     cmp     eax, r13d
     jne     .unwait
 
-    lea     rdi, [rel tp_gen]
-    mov     esi, FUTEX_WAIT_PRIVATE
-    mov     edx, r13d
-    xor     r10d, r10d
-    xor     r8d, r8d
-    xor     r9d, r9d
-    mov     eax, SYS_futex
-    syscall
+    TP_WAIT tp_gen, r13d
 
 .unwait:
     lock dec dword [rel tp_waiters]
@@ -234,10 +299,37 @@ tp_init:
     jmp     .worker_wait
 
 .worker_exit:
+%ifdef MACOS
+    ; bsdthread_terminate(0, 0, 0, 0): end this thread only (SYS_exit would end the process)
+    xor     edi, edi
+    xor     esi, esi
+    xor     edx, edx
+    xor     r10d, r10d
+    mov     eax, SYS_bsdthread_terminate
+    syscall
+.park:                                  ; never reached; park forever if it returns
+    TP_WAIT tp_park, 0
+    jmp     .park
+%else
     xor     edi, edi
     mov     eax, SYS_exit
     syscall
     hlt
+%endif
+
+%ifdef MACOS
+; ----------------------------------------------------------------------------
+; Kernel thread entry registered via bsdthread_register.
+; XNU enters with rdi = pthread, rsi = kport, rdx = func, rcx = arg (tid),
+; r8 = stack_top, r9 = flags; rsp is unreliable -> take it from r8.
+; ----------------------------------------------------------------------------
+tp_thread_start:
+    mov     rsp, r8
+    and     rsp, -16
+    mov     r12, rcx                    ; worker tid
+    xor     r13d, r13d                  ; my_gen = 0
+    jmp     tp_init.worker_wait
+%endif
 
 ; ----------------------------------------------------------------------------
 ; void tp_shutdown(void)
@@ -247,14 +339,7 @@ tp_shutdown:
     jle     .ret
     mov     dword [rel tp_stop], 1
     lock inc dword [rel tp_gen]
-    lea     rdi, [rel tp_gen]
-    mov     esi, FUTEX_WAKE_PRIVATE
-    mov     edx, FUTEX_WAKE_ALL
-    xor     r10d, r10d
-    xor     r8d, r8d
-    xor     r9d, r9d
-    mov     eax, SYS_futex
-    syscall
+    TP_WAKE_ALL tp_gen
 .ret:
     ret
 
@@ -301,14 +386,7 @@ tp_matmul_q8_0:
 
     cmp     dword [rel tp_waiters], 0
     je      .run_main_slice
-    lea     rdi, [rel tp_gen]
-    mov     esi, FUTEX_WAKE_PRIVATE
-    mov     edx, FUTEX_WAKE_ALL
-    xor     r10d, r10d
-    xor     r8d, r8d
-    xor     r9d, r9d
-    mov     eax, SYS_futex
-    syscall
+    TP_WAKE_ALL tp_gen
 
 .run_main_slice:
     mov     rax, [rel tp_M]
@@ -403,14 +481,7 @@ tp_gqa_attn:
 
     cmp     dword [rel tp_waiters], 0
     je      tp_matmul_q8_0.run_main_slice
-    lea     rdi, [rel tp_gen]
-    mov     esi, FUTEX_WAKE_PRIVATE
-    mov     edx, FUTEX_WAKE_ALL
-    xor     r10d, r10d
-    xor     r8d, r8d
-    xor     r9d, r9d
-    mov     eax, SYS_futex
-    syscall
+    TP_WAKE_ALL tp_gen
     jmp     tp_matmul_q8_0.run_main_slice
 
 .attn_single:
@@ -433,6 +504,12 @@ tp_K:         resq 1
 alignb 64
 tp_waiters:   resd 1
 resb 60
+
+%ifdef MACOS
+tp_registered: resb 1
+alignb 4
+tp_park:      resd 1
+%endif
 
 alignb 64
 ; 64-byte isolated completion slot per worker (MAX_THREADS * 64 = 4096 bytes in .bss)

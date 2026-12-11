@@ -846,7 +846,7 @@ read_stdin_line:
     mov     rsi, rsp
     mov     edx, 1
     mov     eax, SYS_read
-    syscall
+    OSCALL
     cmp     rax, -4                     ; EINTR
     je      .rd_lp
     test    rax, rax

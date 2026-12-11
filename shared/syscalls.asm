@@ -33,12 +33,18 @@ global write_f64_2dp
 ; rdi = path -> rax = fd (or negative errno)
 ; ----------------------------------------------------------------------------
 sys_openat_ro:
+%ifdef MACOS
+    xor     esi, esi            ; O_RDONLY
+    xor     edx, edx
+    mov     eax, SYS_open
+%else
     mov     rsi, rdi
     mov     rdi, AT_FDCWD
     xor     edx, edx            ; O_RDONLY
     xor     r10d, r10d
     mov     eax, SYS_openat
-    syscall
+%endif
+    OSCALL
     ret
 
 ; ----------------------------------------------------------------------------
@@ -46,12 +52,18 @@ sys_openat_ro:
 ; rdi = path -> rax = fd (or negative errno)
 ; ----------------------------------------------------------------------------
 sys_openat_wr:
+%ifdef MACOS
+    mov     esi, O_WRONLY_CREAT_TR
+    mov     edx, MODE_0644
+    mov     eax, SYS_open
+%else
     mov     rsi, rdi
     mov     rdi, AT_FDCWD
     mov     edx, O_WRONLY_CREAT_TR
     mov     r10d, MODE_0644
     mov     eax, SYS_openat
-    syscall
+%endif
+    OSCALL
     ret
 
 ; ----------------------------------------------------------------------------
@@ -59,7 +71,7 @@ sys_openat_wr:
 ; ----------------------------------------------------------------------------
 sys_close:
     mov     eax, SYS_close
-    syscall
+    OSCALL
     ret
 
 ; ----------------------------------------------------------------------------
@@ -67,7 +79,7 @@ sys_close:
 ; ----------------------------------------------------------------------------
 sys_fstat:
     mov     eax, SYS_fstat
-    syscall
+    OSCALL
     ret
 
 ; ----------------------------------------------------------------------------
@@ -82,7 +94,7 @@ sys_mmap_file:
     mov     r10d, MAP_PRIVATE
     xor     r9d, r9d            ; offset = 0
     mov     eax, SYS_mmap
-    syscall
+    OSCALL
     ret
 
 ; ----------------------------------------------------------------------------
@@ -97,7 +109,7 @@ sys_mmap_anon:
     mov     r8, -1              ; fd = -1
     xor     r9d, r9d            ; offset = 0
     mov     eax, SYS_mmap
-    syscall
+    OSCALL
     ret
 
 ; ----------------------------------------------------------------------------
@@ -105,7 +117,7 @@ sys_mmap_anon:
 ; ----------------------------------------------------------------------------
 sys_munmap:
     mov     eax, SYS_munmap
-    syscall
+    OSCALL
     ret
 
 ; ----------------------------------------------------------------------------
@@ -126,7 +138,7 @@ sys_write_all:
     mov     rsi, r12
     mov     rdx, r13
     mov     eax, SYS_write
-    syscall
+    OSCALL
     cmp     rax, -4             ; EINTR
     je      .loop
     test    rax, rax
@@ -151,6 +163,31 @@ sys_write_all:
 ; Returns CLOCK_MONOTONIC time in nanoseconds.
 ; ----------------------------------------------------------------------------
 sys_clock_ns:
+%ifdef MACOS
+    ; XNU has no clock_gettime syscall: gettimeofday(tv, NULL, NULL) (us resolution).
+    ; Older kernels return sec in rax / usec in edx; newer ones fill *tv, rax = 0.
+    sub     rsp, 24             ; struct timeval { int64 tv_sec; int32 tv_usec; }
+    mov     qword [rsp], 0
+    mov     qword [rsp + 8], 0
+    mov     rdi, rsp
+    xor     esi, esi
+    xor     edx, edx
+    mov     eax, SYS_gettimeofday
+    syscall
+    test    rax, rax
+    jz      .from_tv
+    mov     ecx, edx            ; usec (register return)
+    jmp     .mk_ns
+.from_tv:
+    mov     rax, [rsp]          ; tv_sec
+    mov     ecx, dword [rsp + 8]; tv_usec
+.mk_ns:
+    imul    rax, rax, 1000000000
+    imul    rcx, rcx, 1000
+    add     rax, rcx
+    add     rsp, 24
+    ret
+%else
     sub     rsp, 24             ; struct timespec { int64 tv_sec; int64 tv_nsec; }
     mov     edi, CLOCK_MONOTONIC
     mov     rsi, rsp
@@ -161,6 +198,7 @@ sys_clock_ns:
     add     rax, [rsp + 8]      ; + tv_nsec
     add     rsp, 24
     ret
+%endif
 
 ; ----------------------------------------------------------------------------
 ; void sys_exit_group(int code)

@@ -34,6 +34,35 @@ Measured on the same machine (**AMD EPYC 7642**, 47C online, 256 MiB L3, DDR4, C
 
 ---
 
+## macOS Ports: Apple Chips (AArch64 + NEON) and Intel (this fork)
+
+This fork adds two native macOS builds of `01-qwen3-inference`. The upstream Linux x86_64 build is unchanged.
+
+| Target | Source | Build | Output |
+|---|---|---|---|
+| Apple-chip macOS (AArch64 + NEON) | `arm64/` | `make -f arm64/Makefile asm-llm` | `build-arm64/asm-llm` (38,488 bytes, Mach-O arm64) |
+| Intel macOS (x86_64, AVX2) | `shared/`, `01-qwen3-inference/` with `-DMACOS` | `bash scripts/build-macos.sh` (needs `nasm`) | `build-macos/asm-llm` |
+
+```bash
+# Apple-chip Mac: system clang only, nothing to install
+make -f arm64/Makefile asm-llm
+./build-arm64/asm-llm -m qwen3-0.6b-q8_0.asmbin -p "Hello" -n 64 -t 4
+```
+
+Scope of the AArch64 port: the `FAST_Q8=1` (INT8 x INT8) inference path of phase 01. Not ported: the `FAST_Q8=0` path, the bare-metal OS (phase 02) and phases 03 to 05. Details: [`PORT-ARM64.md`](PORT-ARM64.md) (line-by-line inventory and method), [`arm64/STATUS.md`](arm64/STATUS.md) (what is ported and how each file is checked), [`arm64/CONVENTIONS.md`](arm64/CONVENTIONS.md).
+
+### AArch64 vs `llama.cpp` on an Apple M4 Max (`Qwen3-0.6B Q8_0`, 64 generated tokens, 3-run average)
+
+| Threads | `llama.cpp` 1.1.1 CPU (`-ngl 0`) | `llm.asm` arm64 | `llama.cpp` Metal (`-ngl 99`) |
+|---:|---:|---:|---:|
+| **1** | 109.83 tok/s | 91.46 tok/s | — |
+| **4** | 254.07 tok/s | **289.10 tok/s** | — |
+| **10** | 261.78 tok/s | 236.38 tok/s | 320.88 tok/s |
+
+The AArch64 port is ahead of `llama.cpp` CPU at 4 threads and behind at 1 and 10 threads; Metal is faster than both. Prompt processing is about 3x to 6x slower than `llama.cpp` (token-by-token GEMV against batched GEMM). Peak RSS at 4 threads is about half (637 MiB against 1333 MiB). Full tables, raw runs and caveats are in [`PORT-ARM64.md`](PORT-ARM64.md), section 5.1.
+
+---
+
 ## Live Output & Visual Proof
 
 ### Phase 2: Booting Qwen3-0.6B Directly on Bare Metal (QEMU KVM, 16 vCPUs)
